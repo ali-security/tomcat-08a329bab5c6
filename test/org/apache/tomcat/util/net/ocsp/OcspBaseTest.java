@@ -36,6 +36,7 @@ import org.junit.runners.Parameterized.Parameters;
 import org.apache.catalina.Context;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
+import org.apache.tomcat.jni.Library;
 import org.apache.tomcat.util.buf.ByteChunk;
 import org.apache.tomcat.util.net.SSLHostConfig;
 import org.apache.tomcat.util.net.TesterSupport;
@@ -97,6 +98,48 @@ public class OcspBaseTest extends TomcatBaseTest {
         super.setUp();
         Tomcat tomcat = getTomcatInstance();
         TesterSupport.configureSSLImplementation(tomcat, sslImplementationName, useOpenSSL);
+    }
+
+
+    /*
+     * The test certificates list two OCSP URLs in their Authority Information Access extension. The OpenSSL FFM
+     * (panama) OpenSSLEngine in this version only parses an extension holding a single OCSP URL (multiple URL support
+     * was added upstream in 23b9f256) so, with OpenSSL trust, it logs a parse error and never queries the OCSP
+     * responder. Tests that require the handshake to fail because the OCSP check failed therefore cannot pass for that
+     * configuration and are skipped. The OpenSSL FFM implementation is not included in tomcat-embed-core.
+     */
+    protected void assumeOcspFailureDetectable() {
+        Assume.assumeFalse("OpenSSL FFM cannot parse the multiple OCSP URLs in the test certificates",
+                "OpenSSL-FFM".equals(connectorName) && useOpenSSLTrust);
+    }
+
+
+    /*
+     * The test certificates list two OCSP URLs in their Authority Information Access extension. Tomcat Native before
+     * 2.0.14 cannot handle OCSP requests with multiple responder URIs so, with OpenSSL trust and OCSP enabled, every
+     * handshake fails. Tests that require the OCSP check to succeed (or soft fail) cannot pass for that configuration
+     * and are skipped. Tests that expect the handshake to fail still run. Must be called after Tomcat has started so
+     * the Tomcat Native version is known.
+     */
+    protected void assumeTcnativeOcspUrlsSupported(ClientCertificateVerification verifyClientCert, Boolean softFail) {
+        if ("OpenSSL".equals(connectorName) && useOpenSSLTrust &&
+                verifyClientCert == ClientCertificateVerification.ENABLED && !Boolean.FALSE.equals(softFail) &&
+                !isHandshakeFailureExpected()) {
+            int major = Library.TCN_MAJOR_VERSION;
+            int minor = Library.TCN_MINOR_VERSION;
+            int patch = Library.TCN_PATCH_VERSION;
+            boolean supported = major > 2 || (major == 2 && (minor > 0 || patch >= 14));
+            Assume.assumeTrue("Tomcat Native " + major + "." + minor + "." + patch +
+                    " cannot handle the multiple OCSP URLs in the test certificates", supported);
+        }
+    }
+
+
+    /*
+     * Tests that expect the TLS handshake to fail override this.
+     */
+    protected boolean isHandshakeFailureExpected() {
+        return false;
     }
 
 
@@ -168,6 +211,8 @@ public class OcspBaseTest extends TomcatBaseTest {
         }
 
         tomcat.start();
+
+        assumeTcnativeOcspUrlsSupported(verifyClientCert, softFail);
 
         int rc = getUrl("https://localhost:" + getPort() + "/simple", new ByteChunk(), false);
 
