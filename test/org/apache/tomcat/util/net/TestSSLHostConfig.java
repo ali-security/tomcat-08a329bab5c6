@@ -21,6 +21,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.util.ArrayList;
 import java.util.List;
 
 import org.junit.Assert;
@@ -143,6 +144,79 @@ public class TestSSLHostConfig {
         // TLSv1.2 then TLSv1.3 - TLSv1.2 name should be filtered out
         hc.setCipherSuites(c2.getOpenSSLAlias() + ":" + c1.getOpenSSLAlias());
         Assert.assertEquals(c1.getOpenSSLAlias(), hc.getCipherSuites());
+    }
+
+
+    /*
+     * The configured cipher order must be respected when converting the configuration to the list of JSSE cipher names
+     * (the JSSE enabled cipher suites are in preference order). TLS 1.3 cipher suites are first in the list.
+     */
+    @Test
+    public void testJsseCipherNamesOrder01() {
+        SSLHostConfig hc = new SSLHostConfig();
+
+        // TLSv1.3 cipher suites in a non-default preference order
+        Cipher[] tls13 = new Cipher[] { Cipher.TLS_CHACHA20_POLY1305_SHA256, Cipher.TLS_AES_128_GCM_SHA256,
+                Cipher.TLS_AES_256_GCM_SHA384 };
+        // TLSv1.2 ciphers in an explicit preference order with the weakest ones last
+        Cipher[] tls12 = new Cipher[] { Cipher.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+                Cipher.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, Cipher.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                Cipher.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, Cipher.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                Cipher.TLS_DHE_RSA_WITH_AES_256_GCM_SHA384, Cipher.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
+                Cipher.TLS_RSA_WITH_AES_256_GCM_SHA384, Cipher.TLS_RSA_WITH_AES_128_GCM_SHA256,
+                Cipher.TLS_RSA_WITH_AES_256_CBC_SHA, Cipher.TLS_RSA_WITH_AES_128_CBC_SHA };
+
+        hc.setCipherSuites(toOpenSSLString(tls13));
+        hc.setCiphers(toOpenSSLString(tls12));
+
+        List<String> expected = new ArrayList<>();
+        addJsseNames(expected, tls13);
+        addJsseNames(expected, tls12);
+
+        Assert.assertEquals(expected, hc.getJsseCipherNames());
+    }
+
+
+    @Test
+    public void testJsseCipherNamesOrder02() {
+        SSLHostConfig hc = new SSLHostConfig();
+
+        // TLSv1.2 ciphers in an explicit preference order, default TLSv1.3 cipher suites
+        Cipher[] tls12 = new Cipher[] { Cipher.TLS_RSA_WITH_AES_128_CBC_SHA, Cipher.TLS_RSA_WITH_AES_256_CBC_SHA,
+                Cipher.TLS_RSA_WITH_AES_128_GCM_SHA256, Cipher.TLS_RSA_WITH_AES_256_GCM_SHA384,
+                Cipher.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256, Cipher.TLS_DHE_RSA_WITH_AES_256_GCM_SHA384,
+                Cipher.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, Cipher.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                Cipher.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, Cipher.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                Cipher.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 };
+
+        hc.setCiphers(toOpenSSLString(tls12));
+
+        List<String> expected = new ArrayList<>();
+        for (String tls13 : SSLHostConfig.DEFAULT_TLS_CIPHERS_13.split(":")) {
+            addJsseNames(expected, Cipher.valueOf(tls13));
+        }
+        addJsseNames(expected, tls12);
+
+        Assert.assertEquals(expected, hc.getJsseCipherNames());
+    }
+
+
+    private static String toOpenSSLString(Cipher... ciphers) {
+        StringBuilder sb = new StringBuilder();
+        for (Cipher cipher : ciphers) {
+            if (!sb.isEmpty()) {
+                sb.append(':');
+            }
+            sb.append(cipher.name());
+        }
+        return sb.toString();
+    }
+
+
+    private static void addJsseNames(List<String> names, Cipher... ciphers) {
+        for (Cipher cipher : ciphers) {
+            names.addAll(cipher.getJsseNames());
+        }
     }
 
 
