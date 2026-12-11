@@ -17,11 +17,19 @@
 package org.apache.tomcat.util.net.ocsp;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.PrintStream;
 import java.io.Reader;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -36,20 +44,73 @@ import org.apache.tomcat.util.net.TesterSupport;
  * There is a command line option to redirect stdout (which could be redirected to /dev/null), but there is no option to
  * redirect stderr. Therefore, this class uses a couple of dedicated threads to read stdout and stderr. By default, the
  * output is ignored, but it can be dumped to Java's stdout/stderr if required for debugging purposes.
+ *
+ * The OpenSSL ocsp tool can only return signed responses based on the provided index. To test the handling of error
+ * responses, a fixed response may be configured. In that case a simple Java based responder is used that returns the
+ * configured response to every request.
  */
 public class TesterOcspResponder {
 
-    private static List<String> ocspArgs = Arrays.asList("ocsp", "-port", "8888", "-text", "-index",
-            TesterSupport.DB_INDEX, "-CA", TesterSupport.CA_CERT_PEM, "-rkey", TesterSupport.OCSP_RESPONDER_RSA_KEY,
-            "-rsigner", TesterSupport.OCSP_RESPONDER_RSA_CERT, "-nmin", "60");
+    private final int port;
+    private final List<String> ocspArgs;
 
     private Process p;
+    private FixedResponseServer fixedResponseServer;
+    private volatile OcspResponse fixedResponse;
+
+
+    public TesterOcspResponder() {
+        this(8888);
+    }
+
+
+    public TesterOcspResponder(int port) {
+        this(port, TesterSupport.DB_INDEX, TesterSupport.CA_CERT_PEM, TesterSupport.OCSP_RESPONDER_RSA_KEY,
+                TesterSupport.OCSP_RESPONDER_RSA_CERT);
+    }
+
+
+    public TesterOcspResponder(int port, String index, String caCert, String responderKey, String responderCert) {
+        this.port = port;
+        ocspArgs = Arrays.asList("ocsp", "-port", Integer.toString(port), "-text", "-index", index, "-CA", caCert,
+                "-rkey", responderKey, "-rsigner", responderCert, "-nmin", "60");
+    }
+
+
+    /**
+     * Configure a fixed response to return to every request rather than using the OpenSSL ocsp tool. May be changed
+     * while the responder is running if the responder was started with a fixed response.
+     *
+     * @param fixedResponse The response to return
+     */
+    public void setFixedResponse(OcspResponse fixedResponse) {
+        this.fixedResponse = fixedResponse;
+    }
+
 
     public void start() throws IOException {
-        if (p != null) {
+        if (p != null || fixedResponseServer != null) {
             throw new IllegalStateException("Already started");
         }
 
+        if (fixedResponse != null) {
+            fixedResponseServer = new FixedResponseServer(port);
+            Thread t = new Thread(fixedResponseServer, "TesterOcspResponder-" + port);
+            t.setDaemon(true);
+            t.start();
+            return;
+        }
+
+        p = createOpenSSLProcessBuilder(ocspArgs).start();
+
+        redirect(p.inputReader(), System.out, true);
+        redirect(p.errorReader(), System.err, true);
+
+        Assert.assertTrue(p.isAlive());
+    }
+
+
+    static ProcessBuilder createOpenSSLProcessBuilder(List<String> args) {
         String openSSLPath = System.getProperty("tomcat.test.openssl.path");
         String openSSLLibPath = null;
         if (openSSLPath == null || openSSLPath.length() == 0) {
@@ -62,7 +123,7 @@ public class TesterOcspResponder {
         }
         List<String> cmd = new ArrayList<>();
         cmd.add(openSSLPath);
-        cmd.addAll(ocspArgs);
+        cmd.addAll(args);
 
         ProcessBuilder pb = new ProcessBuilder(cmd.toArray(new String[0]));
 
@@ -77,15 +138,16 @@ public class TesterOcspResponder {
             env.put("LD_LIBRARY_PATH", libraryPath);
         }
 
-        p = pb.start();
-
-        redirect(p.inputReader(), System.out, true);
-        redirect(p.errorReader(), System.err, true);
-
-        Assert.assertTrue(p.isAlive());
+        return pb;
     }
 
+
     public void stop() {
+        if (fixedResponseServer != null) {
+            fixedResponseServer.stop();
+            fixedResponseServer = null;
+            return;
+        }
         if (p == null) {
             throw new IllegalStateException("Not started");
         }
@@ -119,5 +181,107 @@ public class TesterOcspResponder {
             }
 
         }).start();
+    }
+
+
+    private class FixedResponseServer implements Runnable {
+
+        private final ServerSocket serverSocket;
+
+        FixedResponseServer(int port) throws IOException {
+            serverSocket = new ServerSocket();
+            serverSocket.setReuseAddress(true);
+            try {
+                serverSocket.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), port));
+            } catch (IOException ioe) {
+                serverSocket.close();
+                throw ioe;
+            }
+        }
+
+        @Override
+        public void run() {
+            while (!serverSocket.isClosed()) {
+                try (Socket socket = serverSocket.accept()) {
+                    socket.setSoTimeout(10000);
+                    readRequest(socket.getInputStream());
+                    writeResponse(socket.getOutputStream(), fixedResponse);
+                } catch (IOException ioe) {
+                    if (!serverSocket.isClosed()) {
+                        ioe.printStackTrace();
+                    }
+                }
+            }
+        }
+
+        void stop() {
+            try {
+                serverSocket.close();
+            } catch (IOException ioe) {
+                ioe.printStackTrace();
+            }
+        }
+
+        private void readRequest(InputStream is) throws IOException {
+            // Read the request headers
+            StringBuilder headers = new StringBuilder();
+            int b;
+            while ((b = is.read()) != -1) {
+                headers.append((char) b);
+                if (headers.length() > 3 && headers.lastIndexOf("\r\n\r\n") == headers.length() - 4) {
+                    break;
+                }
+            }
+            // Swallow the request body (if any)
+            int contentLength = 0;
+            for (String header : headers.toString().split("\r\n")) {
+                if (header.toLowerCase(Locale.ENGLISH).startsWith("content-length:")) {
+                    contentLength = Integer.parseInt(header.substring(15).trim());
+                }
+            }
+            for (int i = 0; i < contentLength; i++) {
+                if (is.read() == -1) {
+                    break;
+                }
+            }
+        }
+
+        private void writeResponse(OutputStream os, OcspResponse response) throws IOException {
+            if (response.getResponseStatus() < 0) {
+                os.write(("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .getBytes(StandardCharsets.ISO_8859_1));
+            } else {
+                // DER encoded OCSPResponse containing only the (unsuccessful) response status
+                byte[] body = new byte[] { 0x30, 0x03, 0x0A, 0x01, (byte) response.getResponseStatus() };
+                os.write(("HTTP/1.1 200 OK\r\nContent-Type: application/ocsp-response\r\nContent-Length: " +
+                        body.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                os.write(body);
+            }
+            os.flush();
+        }
+    }
+
+
+    /*
+     * Fixed responses. The response status values are defined by RFC 6960. INTERNAL_ERROR is a failure of the OCSP
+     * responder that results in an HTTP 500 response rather than an OCSP response.
+     */
+    public enum OcspResponse {
+        MALFORMED_REQUEST(1),
+        INTERNAL_ERROR_STATUS(2),
+        TRY_LATER(3),
+        SIG_REQUIRED(5),
+        UNAUTHORIZED(6),
+        INTERNAL_ERROR(-1);
+
+        private final int responseStatus;
+
+        OcspResponse(int responseStatus) {
+            this.responseStatus = responseStatus;
+        }
+
+        int getResponseStatus() {
+            return responseStatus;
+        }
     }
 }
