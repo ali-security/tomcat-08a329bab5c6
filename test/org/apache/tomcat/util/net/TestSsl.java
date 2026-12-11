@@ -439,6 +439,73 @@ public class TestSsl extends TomcatBaseTest {
 
     }
 
+    @Test
+    public void testSniHostNameCase() throws Exception {
+        System.setProperty("jsse.enableSNIExtension", "true");
+        Tomcat tomcat = getTomcatInstance();
+        tomcat.getConnector().setProperty("strictSni", "true");
+
+        Context root = tomcat.addContext("", TEMP_DIR);
+        Tomcat.addServlet(root, "tester", new TesterServlet());
+        root.addServletMappingDecoded("/", "tester");
+
+        TesterSupport.initSsl(tomcat);
+
+        // Add another config for foobar
+        SSLHostConfig sslHostConfig = new SSLHostConfig();
+        SSLHostConfigCertificate certificate = new SSLHostConfigCertificate(sslHostConfig, Type.UNDEFINED);
+        sslHostConfig.addCertificate(certificate);
+        certificate.setCertificateKeystoreFile(new File(TesterSupport.LOCALHOST_RSA_JKS).getAbsolutePath());
+        certificate.setCertificateKeystorePassword(TesterSupport.JKS_PASS);
+        sslHostConfig.setHostName("foobar");
+        tomcat.getConnector().addSslHostConfig(sslHostConfig);
+
+        TesterSupport.configureSSLImplementation(tomcat, sslImplementationName, useOpenSSL);
+
+        tomcat.start();
+
+        // SNI and host name both use the default config
+        Assert.assertEquals(HttpServletResponse.SC_OK, doSniRequest("something", "something"));
+
+        // SNI and host name only differ in case
+        Assert.assertEquals(HttpServletResponse.SC_OK, doSniRequest("foobar", "FOOBAR"));
+
+        // SNI uses the default config and the host name, once converted to lower case, has its own config. The case
+        // of the host name must not allow the strict SNI check to be bypassed.
+        Assert.assertEquals(HttpServletResponse.SC_BAD_REQUEST, doSniRequest("something", "FOOBAR"));
+        Assert.assertEquals(HttpServletResponse.SC_BAD_REQUEST, doSniRequest("something", "FooBar"));
+    }
+
+    private int doSniRequest(String sniHostName, String hostName) throws Exception {
+        // Use a new client SSL context for every request so a TLS session (and the SNI host name associated with it)
+        // from a previous request is never resumed
+        ClientSSLSocketFactory clientSSLSocketFactory = TesterSupport.configureClientSsl();
+        SSLSocket sslSocket = (SSLSocket) clientSSLSocketFactory.createSocket("localhost", getPort());
+        List<SNIServerName> serverNames = new ArrayList<>(1);
+        serverNames.add(new SNIHostName(sniHostName));
+        SSLParameters params = sslSocket.getSSLParameters();
+        params.setServerNames(serverNames);
+        sslSocket.setSSLParameters(params);
+
+        Client client = new Client();
+        client.setPort(getPort());
+
+        // @formatter:off
+        client.setRequest(new String[] {
+                "GET /tester HTTP/1.1" + CRLF +
+                    "Host: " + hostName + CRLF +
+                    "Connection: Close" + CRLF +
+                    CRLF
+                });
+        // @formatter:on
+        client.connect(sslSocket);
+        client.processRequest(true);
+
+        int statusCode = client.getStatusCode();
+        client.disconnect();
+        return statusCode;
+    }
+
     private static final class Client extends SimpleHttpClient {
 
         @Override
